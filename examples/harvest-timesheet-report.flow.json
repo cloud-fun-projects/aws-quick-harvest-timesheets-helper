@@ -1,0 +1,476 @@
+{
+  "version": "1.0",
+  "title": "Harvest timesheet report",
+  "description": "Builds a client timesheet report from my own Harvest time entries and project budgets for a period, renders it as PDF or XLSX, and emails it from Gmail. Read-only in Harvest.",
+  "inputs": {
+    "from": {
+      "type": "string",
+      "required": false,
+      "description": "Start date of the period (YYYY-MM-DD). Leave empty for Monday of last week."
+    },
+    "to": {
+      "type": "string",
+      "required": false,
+      "description": "End date of the period (YYYY-MM-DD). Leave empty for Sunday of last week."
+    },
+    "client_name": {
+      "type": "string",
+      "required": true,
+      "description": "Name of the Harvest client to report on."
+    },
+    "expected_hours": {
+      "type": "number",
+      "required": false,
+      "description": "Optional hours agreed with the client for the period; used only for the internal gap check."
+    },
+    "output_format": {
+      "type": "string",
+      "required": true,
+      "default": "pdf",
+      "description": "Report file format: pdf or xlsx."
+    },
+    "recipient_email": {
+      "type": "string",
+      "required": true,
+      "default": "timesheets@client-domain.com",
+      "description": "Email address the report is sent to."
+    },
+    "cc_email": {
+      "type": "string",
+      "required": false,
+      "description": "Optional email address to copy on the report email."
+    }
+  },
+  "steps": [
+    {
+      "id": "resolve_period",
+      "type": "code",
+      "title": "Resolve the reporting period",
+      "description": "Fills in last week's Monday and Sunday when from/to are empty and validates the output format.",
+      "input": {
+        "from_date": "inputs.from",
+        "to_date": "inputs.to",
+        "fmt": "inputs.output_format"
+      },
+      "code": "import datetime\ntoday = datetime.date.today()\nlast_monday = today - datetime.timedelta(days=today.weekday() + 7)\nlast_sunday = last_monday + datetime.timedelta(days=6)\nf = inputs.get('from_date') or last_monday.isoformat()\nt = inputs.get('to_date') or last_sunday.isoformat()\ndatetime.date.fromisoformat(f)\ndatetime.date.fromisoformat(t)\nif f > t:\n    raise ValueError(f\"'from' ({f}) is after 'to' ({t})\")\nfmt = (inputs.get('fmt') or 'pdf').strip().lower()\nif fmt not in ('pdf', 'xlsx'):\n    raise ValueError(f\"output_format must be pdf or xlsx, got {fmt}\")\nreturn {'from_date': f, 'to_date': t, 'output_format': fmt}\n",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "from_date": {
+            "type": "string"
+          },
+          "to_date": {
+            "type": "string"
+          },
+          "output_format": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from_date",
+          "to_date",
+          "output_format"
+        ]
+      }
+    },
+    {
+      "id": "fetch_harvest",
+      "type": "agent",
+      "title": "Read my Harvest time and budgets",
+      "description": "Reads account settings, finds the client's projects, pulls only my own time entries for the period (all pages) and each project's budget.",
+      "input": {
+        "client_name": "inputs.client_name",
+        "from_date": "resolve_period.from_date",
+        "to_date": "resolve_period.to_date"
+      },
+      "tools": [
+        "quick_suite__harvest_mcp"
+      ],
+      "skills": [
+        "quick_suite__harvest_mcp"
+      ],
+      "prompt": "Use ONLY read-only Harvest actions. Never create, update, delete, start or stop anything.\n1. Call get_account_settings and note the time rounding setting, whether notes are required, and the week start day.\n2. Use list_clients to find the client matching \"{client_name}\" (case-insensitive; prefer an exact match). If none or several equally plausible matches exist, fail and name the candidates. Then use list_projects to get that client's projects.\n3. Use list_time_entries for the signed-in user ONLY (me), for those projects, from {from_date} to {to_date} inclusive. Paginate with next_cursor until there are no more pages. Do not read, include or break down any teammate's time; drop any entry that belongs to another user. For hours, use rounded_hours when present, otherwise hours. For each entry keep project name, task name, date, hours, billable, is_invoiced and notes (empty string if none).\n4. For each project, call get_project_budget and copy its values as returned, without recalculating from time entries: budget, hours_spent, budget scope/by, over_budget_notification_percentage, and the task_budgets list (task, budget, spent, remaining, percent_spent, over_budget). Use null for values Harvest does not return.\n",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "client_name": {
+            "type": "string",
+            "description": "Client name as it appears in Harvest"
+          },
+          "rounding": {
+            "type": "string"
+          },
+          "notes_required": {
+            "type": "boolean"
+          },
+          "week_start_day": {
+            "type": "string"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "type": "string"
+                },
+                "task": {
+                  "type": "string"
+                },
+                "date": {
+                  "type": "string"
+                },
+                "hours": {
+                  "type": "number"
+                },
+                "billable": {
+                  "type": "boolean"
+                },
+                "is_invoiced": {
+                  "type": "boolean"
+                },
+                "notes": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "project",
+                "task",
+                "date",
+                "hours",
+                "billable",
+                "is_invoiced",
+                "notes"
+              ]
+            }
+          },
+          "budgets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "type": "string"
+                },
+                "budget_by": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "budget": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "hours_spent": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "remaining": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "percent_spent": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "over_budget_notification_percentage": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "task_budgets": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "task": {
+                        "type": "string"
+                      },
+                      "budget": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "spent": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "remaining": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "percent_spent": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "over_budget": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "task"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "project",
+                "task_budgets"
+              ]
+            }
+          }
+        },
+        "required": [
+          "client_name",
+          "rounding",
+          "notes_required",
+          "week_start_day",
+          "entries",
+          "budgets"
+        ]
+      },
+      "dependent_resources": [
+        {
+          "type": "ACTION_CONNECTOR",
+          "resource_id": "<YOUR_HARVEST_MCP_CONNECTOR_ID>"
+        },
+        {
+          "type": "AGENTS",
+          "resource_id": "*"
+        },
+        {
+          "type": "SPACE",
+          "resource_id": "*"
+        }
+      ]
+    },
+    {
+      "id": "aggregate",
+      "type": "code",
+      "title": "Total hours and run checks",
+      "description": "Sums my entries by project and task (total, billable, non-billable, not invoiced), flags budgets at the notification threshold, and builds the internal checks: gap to expected hours, days with no entries, entries missing notes.",
+      "input": {
+        "entries": "fetch_harvest.entries",
+        "budgets": "fetch_harvest.budgets",
+        "from_date": "resolve_period.from_date",
+        "to_date": "resolve_period.to_date",
+        "expected_hours": "inputs.expected_hours"
+      },
+      "code": "import datetime\nentries = inputs['entries'] or []\ndef bucket():\n    return {'total': 0.0, 'billable': 0.0, 'non_billable': 0.0, 'uninvoiced': 0.0}\ndef add(b, e):\n    h = float(e.get('hours') or 0)\n    b['total'] += h\n    if e.get('billable'):\n        b['billable'] += h\n    else:\n        b['non_billable'] += h\n    if not e.get('is_invoiced'):\n        b['uninvoiced'] += h\ntot = bucket(); by_p = {}; by_t = {}\nfor e in entries:\n    add(tot, e)\n    add(by_p.setdefault(e['project'], bucket()), e)\n    add(by_t.setdefault((e['project'], e['task']), bucket()), e)\nr = lambda b: {k: round(v, 2) for k, v in b.items()}\nby_project = [dict(project=p, **r(b)) for p, b in sorted(by_p.items())]\nby_task = [dict(project=p, task=t, **r(b)) for (p, t), b in sorted(by_t.items())]\ntot = r(tot)\nbillable_pct = round(100 * tot['billable'] / tot['total'], 1) if tot['total'] else 0.0\n# budget flags (Harvest values as returned)\nflags = []\nfor b in inputs['budgets'] or []:\n    thr = b.get('over_budget_notification_percentage')\n    ps = b.get('percent_spent')\n    if thr is not None and ps is not None and ps >= thr:\n        flags.append(f\"Project {b['project']}: {ps}% of budget spent (threshold {thr}%)\")\n    for tb in b.get('task_budgets') or []:\n        tps = tb.get('percent_spent')\n        if tb.get('over_budget') or (thr is not None and tps is not None and tps >= thr):\n            flags.append(f\"Task {tb['task']} ({b['project']}): {tps}% spent\" + (\" - over budget\" if tb.get('over_budget') else \"\"))\n# internal checks\nissues = []\nexp = inputs.get('expected_hours')\ngap = None\nif exp is not None:\n    gap = round(tot['total'] - float(exp), 2)\n    issues.append(f\"Logged {tot['total']}h vs expected {exp}h (gap {gap:+}h)\")\nd0 = datetime.date.fromisoformat(inputs['from_date']); d1 = datetime.date.fromisoformat(inputs['to_date'])\nlogged_days = {e['date'] for e in entries}\nmissing = []\nd = d0\nwhile d <= d1:\n    if d.isoformat() not in logged_days:\n        missing.append(d.isoformat())\n    d += datetime.timedelta(days=1)\nif missing:\n    issues.append(\"Days with no entries: \" + \", \".join(missing))\nno_notes = [e for e in entries if not (e.get('notes') or '').strip()]\nfor e in no_notes:\n    issues.append(f\"Entry without notes: {e['date']} {e['project']} / {e['task']} ({e['hours']}h)\")\nnotes_by_project = {}\nfor e in entries:\n    if (e.get('notes') or '').strip():\n        notes_by_project.setdefault(e['project'], []).append(f\"{e['date']} [{e['task']}] {e['notes']}\")\nreturn {\n    'total_hours': tot['total'], 'billable_hours': tot['billable'],\n    'non_billable_hours': tot['non_billable'], 'uninvoiced_hours': tot['uninvoiced'],\n    'billable_pct': billable_pct, 'by_project': by_project, 'by_task': by_task,\n    'budget_flags': flags, 'issues_for_me': issues,\n    'notes_by_project': notes_by_project, 'entry_count': len(entries)\n}\n",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "total_hours": {
+            "type": "number"
+          },
+          "billable_hours": {
+            "type": "number"
+          },
+          "non_billable_hours": {
+            "type": "number"
+          },
+          "uninvoiced_hours": {
+            "type": "number"
+          },
+          "billable_pct": {
+            "type": "number"
+          },
+          "by_project": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "by_task": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "budget_flags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "issues_for_me": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "notes_by_project": {
+            "type": "object"
+          },
+          "entry_count": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_hours",
+          "billable_hours",
+          "non_billable_hours",
+          "uninvoiced_hours",
+          "billable_pct",
+          "by_project",
+          "by_task",
+          "budget_flags",
+          "issues_for_me",
+          "notes_by_project",
+          "entry_count"
+        ]
+      }
+    },
+    {
+      "id": "write_narrative",
+      "type": "agent",
+      "title": "Write summary and what was done",
+      "description": "Turns the totals and entry notes into 3-5 client-facing summary bullets and a plain-language 'what was done' paragraph per project.",
+      "input": {
+        "client_name": "fetch_harvest.client_name",
+        "from_date": "resolve_period.from_date",
+        "to_date": "resolve_period.to_date",
+        "totals": "aggregate"
+      },
+      "prompt": "Write client-facing text for a timesheet report for {client_name}, period {from_date} to {to_date}.\nData (totals, per-project and per-task hours, budget flags, and entry notes grouped by project): {totals}\n- summary: 3 to 5 short bullets covering total hours, billable share, main work themes and any budget items at or above the notification threshold.\n- what_was_done: one entry per project with a plain-language paragraph describing the work, based only on the entry notes. Do not invent work not supported by the notes.\nDo NOT mention internal checks (expected-hours gap, missing days, missing notes) — ignore the issues_for_me field.\n",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "summary": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 3,
+            "maxItems": 5
+          },
+          "what_was_done": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "project": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "project",
+                "description"
+              ]
+            }
+          }
+        },
+        "required": [
+          "summary",
+          "what_was_done"
+        ]
+      }
+    },
+    {
+      "id": "render_report",
+      "type": "agent",
+      "title": "Render the client report",
+      "description": "Builds the report file in the chosen format with Summary, What was done, By project, By task and Budget status sections.",
+      "input": {
+        "client_name": "fetch_harvest.client_name",
+        "from_date": "resolve_period.from_date",
+        "to_date": "resolve_period.to_date",
+        "fmt": "resolve_period.output_format",
+        "totals": "aggregate",
+        "narrative": "write_narrative",
+        "budgets": "fetch_harvest.budgets"
+      },
+      "skills": [
+        "canvas_pdf",
+        "canvas_xlsx"
+      ],
+      "prompt": "Create a timesheet report file in {fmt} format. If {fmt} is pdf, first call load_skill(\"canvas_pdf\"); if xlsx, first call load_skill(\"canvas_xlsx\"); follow that skill.\nTitle: \"Timesheet report {client_name} {from_date} – {to_date}\".\nSections, in this order (for xlsx, one sheet per section):\n1. Summary — the summary bullets plus totals: total, billable, non-billable, not-yet-invoiced hours and billable %.\n2. What was done — the per-project paragraphs.\n3. By project — table: project, total, billable, non-billable, not invoiced.\n4. By task — table: project, task, total, billable, non-billable, not invoiced.\n5. Budget status — per project: budget scope, budget, hours spent, remaining, % spent; then the task budgets (task, budget, spent, remaining, % spent, over budget). Use the Harvest values exactly as given; highlight the flagged items.\nDo NOT include issues_for_me (gap, missing days, missing notes) anywhere in the file.\nTotals: {totals}\nNarrative: {narrative}\nBudgets: {budgets}\nSave to artifacts/ with a file name containing the client name and period, and return its path.\n",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "report_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "report_path"
+        ]
+      },
+      "tools": [
+        "doc_plan"
+      ]
+    },
+    {
+      "id": "send_email",
+      "type": "agent",
+      "title": "Email the report from Gmail",
+      "description": "Sends the report from my Gmail to the recipient (cc if given) with the summary as the body and the report attached.",
+      "input": {
+        "recipient": "inputs.recipient_email",
+        "cc": "inputs.cc_email",
+        "client_name": "fetch_harvest.client_name",
+        "from_date": "resolve_period.from_date",
+        "to_date": "resolve_period.to_date",
+        "summary": "write_narrative.summary",
+        "report_path": "render_report.report_path"
+      },
+      "tools": [
+        "prepare_file_for_sending_to_connector",
+        "gmail_builtin"
+      ],
+      "skills": [
+        "gmail_builtin"
+      ],
+      "prompt": "Send one email with Gmail from my account.\nTo: {recipient}. CC: {cc} (leave CC empty if that value is blank).\nSubject: \"Timesheet report {client_name} {from_date} – {to_date}\"\nBody: a short greeting, then the summary bullets {summary}, then a closing line saying the full report is attached.\nAttach the file at {report_path}: first prepare it with prepare_file_for_sending_to_connector, then pass the returned object as the attachment.\nSend exactly once; do not retry if the send result is unclear. Set email_sent true only if Gmail confirms the send.\n",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "email_sent": {
+            "type": "boolean"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "email_sent"
+        ]
+      }
+    }
+  ],
+  "outputs": {
+    "report": "render_report.report_path",
+    "summary": "write_narrative.summary",
+    "total_hours": "aggregate.total_hours",
+    "billable_hours": "aggregate.billable_hours",
+    "uninvoiced_hours": "aggregate.uninvoiced_hours",
+    "issues_for_me": "aggregate.issues_for_me",
+    "email_sent": "send_email.email_sent"
+  }
+}
